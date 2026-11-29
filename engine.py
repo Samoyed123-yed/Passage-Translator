@@ -680,6 +680,16 @@ def render(image,mask,regions,vision,language,log=lambda _:None,automatic=False)
             fitted=fit_lobes(text,lobes,font,bubble,r.get('source',''),obstacles,ref)
         if not fitted:fitted=fit_adaptive(text,box,vertical,font,bubble,r.get('source',''),obstacles,r.get('direction_override','auto'),ref,space,r.get('emphasis'),emph_font)
         # A known contour remains mandatory even when the preferred layout fails.
+        if not fitted and vertical:
+            # Last resort before leaving Japanese in a balloon: tighter margins and up to
+            # ~0.58x the source size. Half-translated balloons read worse than smaller type.
+            from typesetting import fit_balloon
+            fitted=fit_balloon(text,box,font,bubble,obstacles,round(ref*.8) if ref else 0,'',space,None,None,False,None,True)
+        if not fitted and bubble:
+            # The balloon contour may be pinched by a tail or neighbouring art; set the
+            # text in its own source box instead (the cleaning still follows the glyphs).
+            fitted=fit_adaptive(text,box,vertical,font,None,'',obstacles,r.get('direction_override','auto'),round(ref*.7) if ref else 0,None)
+            if fitted:fitted['bubble']=True
         if not fitted: r['status']='译文放不下，保留原文'; continue
         vertical=fitted['vertical'];r['render_direction']='vertical' if vertical else 'horizontal'
         from cleaning import clean_region

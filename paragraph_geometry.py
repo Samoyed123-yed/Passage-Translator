@@ -5,6 +5,7 @@ and ambiguous shared components remain the responsibility of later detection.
 """
 import cv2
 import numpy as np
+from PIL import Image
 
 def source_ink_size(region, mask):
     """DB line maps are eroded probability cores, not full character widths.
@@ -309,7 +310,7 @@ def ink_tone(rgb,mask,box):
 def pen_note(tone):
     return tone is not None and tone[0]>=33 and tone[1]<=25
 
-def split_pen_columns(r,mask,rgb):
+def split_pen_columns(r,mask,rgb,enclosures=None):
     """A pen note written beside a balloon joins its detector box; part it from the
     printed columns so it can be left as drawn."""
     if r.get('orientation')!='vertical':return [r]
@@ -321,6 +322,15 @@ def split_pen_columns(r,mask,rgb):
     # Ellipsis dots and slivers are not a note column.
     pen=[c for c in pen if c[1]-c[0]>=.5*min(p[1]-p[0] for p in printed)]
     if not pen:return [r]
+    if enclosures is not None:
+        # A note is written beside the balloon. Columns inside the same balloon as the
+        # print are print too; small or low-resolution lettering only anti-aliases gray
+        # (そろそろ金返した方が / いいよな were cut apart and half left in Japanese).
+        def box_of(g):return [min(c[0] for c in g),min(c[2] for c in g),max(c[1] for c in g),max(c[3] for c in g)]
+        home=enclosures.of(box_of(printed))
+        if home is not None:
+            pen=[c for c in pen if enclosures.of([c[0],c[2],c[1],c[3]])!=home]
+            if not pen:return [r]
     pieces=[];lines=r.get('paragraph_geometry',{}).get('det_lines',[])
     for g,is_pen in ((printed,False),(pen,True)):
         box=[min(c[0] for c in g),min(c[2] for c in g),max(c[1] for c in g),max(c[3] for c in g)]
@@ -330,6 +340,114 @@ def split_pen_columns(r,mask,rgb):
         piece['paragraph_geometry']={'source_box':box[:],'anchor':[(box[0]+box[2])/2,(box[1]+box[3])/2],'method':'split-pen-columns','det_lines':own}
         pieces.append(piece)
     return pieces
+
+def snug_enclosure(enclosures,label,box):
+    """A closed white area about the size of a balloon around this text, not a white panel."""
+    x,y,bw,bh,_=map(int,enclosures.stats[label]);w=max(1,box[2]-box[0]);h=max(1,box[3]-box[1])
+    # A balloon hugs its text (about 2-4x the text area); a white wall or panel
+    # background around floating text is far larger.
+    return bw<=max(4.5*w,3*h) and bh<=max(3.5*h,3*w) and bw*bh<=6*w*h
+
+def stagger_lobes(r,mask):
+    """Right column group set clearly higher (top AND bottom) than the left group, as in
+    a stepped two-rectangle box or a two-lobed balloon: the two lobes, right first."""
+    runs=ink_columns(r,mask)
+    if len(runs)<2:return None
+    wide=max(b-a for a,b,_,_ in runs);main=sorted([c for c in runs if c[1]-c[0]>=wide*.55],key=lambda c:-c[0])
+    if len(main)<2:return None
+    glyph=float(np.median([b-a for a,b,_,_ in main]));best=None
+    for k in range(1,len(main)):
+        R,L=main[:k],main[k:]
+        dt=min(c[2] for c in L)-min(c[2] for c in R);db=max(c[3] for c in L)-max(c[3] for c in R)
+        if dt>glyph and db>glyph and (best is None or min(dt,db)>best[0]):best=(min(dt,db),k)
+    if best is None:return None
+    groups=[main[:best[1]],main[best[1]:]]
+    for c in runs:
+        if c in main:continue
+        cx=(c[0]+c[1])/2;min(groups,key=lambda g:min(abs((a+b)/2-cx) for a,b,_,_ in g)).append(c)
+    return [[min(c[0] for c in g),min(c[2] for c in g),max(c[1] for c in g),max(c[3] for c in g)] for g in groups]
+
+def merge_by_enclosure(image,mask,result,enclosures,gray):
+    """One balloon, one paragraph. The detector often returns a balloon as separate
+    column boxes (見て清正〜 / かわいくね？, これが / 麗亜の / まんこ…), sometimes the same
+    text twice (ハメ撮りは inside だからってハメ撮りは…), and sometimes misses a column
+    entirely (そろそろ). Each piece was then translated, classified and fitted alone:
+    halves left as Japanese, duplicates blocking each other, missed columns never erased."""
+    def area(b):return max(1,(b[2]-b[0])*(b[3]-b[1]))
+    def inter(a,b):return max(0,min(a[2],b[2])-max(a[0],b[0]))*max(0,min(a[3],b[3])-max(a[1],b[1]))
+    # 1. A box lying (almost) entirely inside a larger one is the same text read twice.
+    def dedupe(result):
+        keep=[]
+        for r in sorted(result,key=lambda r:-area(r['box'])):
+            if any(inter(r['box'],k['box'])>=area(r['box'])*.8 and not r.get('pen_note') and not k.get('pen_note') for k in keep):continue
+            keep.append(r)
+        return [r for r in result if r in keep]
+    result=dedupe(result)
+    # 2. Pieces in the same snug white balloon join, except pieces deliberately parted
+    #    (stepped caption boxes split by split_staggered, pen notes, dark shouts).
+    byl={}
+    for r in result:
+        if r.get('pen_note') or r.get('paragraph_geometry',{}).get('method')=='split-staggered-columns':continue
+        label=enclosures.of(r['box'])
+        if label is not None and snug_enclosure(enclosures,label,r['box']):byl.setdefault(label,[]).append(r)
+    def near(a,b,g):
+        # Neighbouring columns of one text: at most ~1.5 glyphs apart on both axes.
+        # Two balloons that touch share one white area but sit farther apart.
+        dx=max(0,max(a[0],b[0])-min(a[2],b[2]));dy=max(0,max(a[1],b[1])-min(a[3],b[3]))
+        return dx<=1.5*g and dy<=1.5*g
+    clusters={}
+    for label,parts in byl.items():
+        g=float(np.median([float(r.get('source_font_size') or 24) for r in parts]))
+        group=[[r] for r in parts];merged=True
+        while merged:
+            merged=False
+            for i in range(len(group)):
+                for j in range(i+1,len(group)):
+                    if any(near(a['box'],b['box'],g) for a in group[i] for b in group[j]):
+                        group[i]+=group.pop(j);merged=True;break
+                if merged:break
+        for k,members in enumerate(group):clusters[(label,k)]=members
+    byl=clusters
+    for label,parts in byl.items():
+        if len(parts)>1:
+            boxes=[r['box'] for r in parts]
+            box=[min(b[0] for b in boxes),min(b[1] for b in boxes),max(b[2] for b in boxes),max(b[3] for b in boxes)]
+            if not snug_enclosure(enclosures,label[0],box):continue
+            r=dict(max(parts,key=lambda r:area(r['box'])));r['box']=box;r['paragraph_parts']=boxes
+            r['paragraph_geometry']={'source_box':box[:],'anchor':[(box[0]+box[2])/2,(box[1]+box[3])/2],'method':'merged-per-balloon',
+                'det_lines':[l for p in parts for l in p.get('paragraph_geometry',{}).get('det_lines',[])]}
+            i=result.index(parts[0]);result[i]=r
+            for p in parts[1:]:result.remove(p)
+            parts[:]=[r]
+    # 3. Glyph-sized dark ink inside the same balloon that no box covers is a missed
+    #    column: widen the box and the glyph mask so it is read and erased too.
+    labels=enclosures.labels;m=np.asarray(mask).copy();changed=False
+    for (label,_k),parts in byl.items():
+        r=parts[0];x,y,bw,bh,_=map(int,enclosures.stats[label])
+        white=(labels[y:y+bh,x:x+bw]==label).astype(np.uint8)
+        contours,_=cv2.findContours(white,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)
+        inside=np.zeros_like(white);cv2.drawContours(inside,contours,-1,1,cv2.FILLED)
+        inside=cv2.erode(inside,np.ones((5,5),np.uint8))
+        ink=(inside>0)&(white==0)&(gray[y:y+bh,x:x+bw]<128)
+        glyph=float(r.get('source_font_size') or 0) or 24.
+        n,lab,st,_=cv2.connectedComponentsWithStats(ink.astype(np.uint8),8)
+        a,b,c,d=r['box'];taken=set()
+        for _pass in range(4):
+            grew=False
+            for i in range(1,n):
+                if i in taken:continue
+                cx,cy,cw,ch,ca=map(int,st[i])
+                if ca<4 or max(cw,ch)>glyph*2.5:continue
+                X0,Y0=x+cx,y+cy
+                if X0+cw<a-1.3*glyph or X0>c+1.3*glyph or Y0+ch<b-1.3*glyph or Y0>d+1.3*glyph:continue
+                taken.add(i);grew=True
+                a,b,c,d=min(a,X0),min(b,Y0),max(c,X0+cw),max(d,Y0+ch)
+                sel=lab[cy:cy+ch,cx:cx+cw]==i;m[Y0:Y0+ch,X0:X0+cw][sel]=255;changed=True
+            if not grew:break
+        if [a,b,c,d]!=r['box']:
+            r['box']=[a,b,c,d];r.setdefault('paragraph_geometry',{})['missed_ink_added']=True
+    if changed:mask.paste(Image.fromarray(m))
+    return dedupe(result)
 
 def merge_japanese(image,mask,regions):
     """Join CTD pieces only with independent evidence of the SAME text paragraph."""
@@ -394,13 +512,20 @@ def merge_japanese(image,mask,regions):
     for piece in loose:
         if join_balloon_neighbour(piece,result,enclosures):result.remove(piece)
     rgb=np.asarray(image.convert('RGB')).astype(int)
-    result=[piece for r in result for piece in split_pen_columns(r,mask,rgb)]
+    result=[piece for r in result for piece in split_pen_columns(r,mask,rgb,enclosures)]
+    result=merge_by_enclosure(image,mask,result,enclosures,gray)
     for r in result:r.pop('source_font_size',None)
     for r in result:
         set_direction(r,mask,'ja')
         r['source_font_size'],r['source_font_size_method']=source_ink_size(r,mask)
         r.setdefault('paragraph_geometry',{}).update(source_lines=r['source_lines'],orientation=r['orientation'],font_size=r['source_font_size'])
-        if r['orientation']=='vertical' and enclosures.of(r['box']) is None and pen_note(ink_tone(rgb,mask,r['box'])):r['pen_note']=True
+        label=enclosures.of(r['box'])
+        if r['orientation']=='vertical' and label is None and pen_note(ink_tone(rgb,mask,r['box'])):r['pen_note']=True
+        if label is not None and snug_enclosure(enclosures,label,r['box']):
+            r['white_enclosure']=True
+            if r['orientation']=='vertical' and 'stagger_lobes' not in r:
+                lobes=stagger_lobes(r,mask)
+                if lobes:r['stagger_lobes']=lobes
     result.sort(key=lambda r:(r['box'][1]//180,-r['box'][0]))
     for i,r in enumerate(result):r['id']=i
     return result

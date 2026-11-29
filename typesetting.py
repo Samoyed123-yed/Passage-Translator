@@ -601,9 +601,12 @@ def fit_lobes(text, lobes, font_path, bubble, source_text, obstacles=(), referen
     mid = round((right[0] + left[2]) / 2); ref = reference_size or 24
     halves = [(max(bx, mid), bX), (bx, min(bX, mid))]
     fits = []
-    for part, source, lobe, (lo_x, hi_x) in zip(parts, sources, (right, left), halves):
+    for k, (part, source, lobe, (lo_x, hi_x)) in enumerate(zip(parts, sources, (right, left), halves)):
         sx = max(lo_x, int(lobe[0] - .8 * ref)); ex = min(hi_x, int(lobe[2] + .8 * ref))
-        sy = max(by, int(lobe[1] - 1.2 * ref)); ey = min(bY, int(lobe[3] + 1.2 * ref))
+        # The high lobe may grow upward, the low lobe downward; neither climbs past the
+        # inner corner of a stepped box into the other rectangle.
+        up, down = (1.2, .3) if k == 0 else (.3, 1.2)
+        sy = max(by, int(lobe[1] - up * ref)); ey = min(bY, int(lobe[3] + down * ref))
         if ex - sx < ref or ey - sy < ref: return None
         space = safe[sy - by:ey - by, sx - bx:ex - bx]
         fitted = fit_balloon(part, (sx, sy, ex, ey), font_path, None, obstacles, reference_size, source, space)

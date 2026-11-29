@@ -95,7 +95,7 @@ def looks_like_sfx(region, zh):
     Sakura marks onomatopoeia it renders with full parentheses, and short pure-katakana
     marks outside a confirmed balloon are almost always sound effects.
     """
-    if region.get('boxed_voice') or region.get('boxed_prose'): return False
+    if region.get('boxed_voice') or region.get('boxed_prose') or region.get('white_enclosure'): return False
     # Text spelling or parentheses alone cannot distinguish a character name or
     # parenthetical narration from an effect. The visual gate owns that decision.
     from visual_evidence import effect_gate

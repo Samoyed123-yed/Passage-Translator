@@ -107,7 +107,7 @@ def in_balloon(r):
     """A drawn balloon or boxed caption: RT-DETR text-in-bubble or bubble seed, or a
     bordered balloon confirmed by the contour check."""
     v=r.get('visual_evidence') or {}
-    return bool(r.get('boxed_voice') or r.get('boxed_prose') or v.get('class')==1 or v.get('bubble_box'))
+    return bool(r.get('boxed_voice') or r.get('boxed_prose') or r.get('white_enclosure') or v.get('class')==1 or v.get('bubble_box'))
 
 # Fillers and set phrases only: OCR of a sign or a sound effect easily yields それは / これ.
 SPOKEN_WORDS={'あの','あのう','あのね','えっと','えと','ねえ','ねぇ','はい','うん','ううん','いいえ',
@@ -200,6 +200,10 @@ class AutoBatch:
                 except (ValueError,json.JSONDecodeError):pass
                 except RuntimeError as exc:
                     if '有效结果' not in str(exc):raise
+            if retry and not r.get('translation') and in_balloon(r):
+                from text_rules import voice_fallback
+                zh=voice_fallback(r.get('source',''))
+                if zh:r.update(translation=zh,kind='dialogue',status='已翻译',automatic_translation_retry=True)
             if retry and not r.get('translation'):
                 auto_preserve(r,'翻译重试后仍无法可靠确定')
         if self.language=='ja' and hasattr(self.translator,'review_translations'):

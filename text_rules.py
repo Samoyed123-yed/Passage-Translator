@@ -53,6 +53,27 @@ def vocalization_only(text):
                 re.fullmatch(r'(?:하아|하악|하앗|허억|흐읏|후우|으윽|으읏|아앗|하읏|으응|아|하|흐)+',s) or
                 re.fullmatch(r'(?:a+h+|h+a+|u+h+|o+h+|h+m+|m+m+|n+g+h+)+',s,re.I))
 
+VOICE_ZH={'あ':'啊','ア':'啊','は':'哈','ハ':'哈','ん':'嗯','ン':'嗯','ふ':'呼','フ':'呼','う':'呜','ウ':'呜',
+          'お':'哦','オ':'哦','ひ':'嘿','ヒ':'嘿','い':'咿','イ':'咿','ぁ':'啊','ァ':'啊','ぅ':'呜','ゥ':'呜','ぉ':'哦','ォ':'哦'}
+
+def voice_fallback(text):
+    """A cry in a balloon whose model translation failed twice (はぁ、はぁ、はぁっ): spell
+    it the way Chinese scanlations do instead of leaving Japanese kana in the balloon."""
+    if not vocalization_only(re.sub('[、，]','',text or '')):return ''
+    out=[];prev=''
+    for ch in unicodedata.normalize('NFKC',text):
+        if ch in VOICE_ZH:
+            zh=VOICE_ZH[ch]
+            if ch in 'ぁァぅゥぉォ' and prev==zh:continue  # はぁ → 哈, not 哈啊 twice over
+            out.append(zh);prev=zh
+        elif ch in 'ー〜~～':out.append('～' if not out or out[-1]!='～' else '');prev=''
+        elif ch in 'っッ':prev=''
+        elif ch in '、,':out.append('，');prev=''
+        elif ch in '♡♥❤！!？?…':out.append(ch);prev=''
+        elif ch in '.。・':out.append('…' if ch!='。' else '。');prev=''
+    zh=re.sub('…+','……',''.join(out)).strip('，')
+    return zh if re.search('[一-鿿]',zh) else ''
+
 def preserve(r,reason):
     r.update(translation='',kind='preserve',status=reason,skip_review=True)
 
