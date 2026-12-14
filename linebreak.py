@@ -8,10 +8,12 @@ import re
 import unicodedata
 from functools import lru_cache
 
-NO_START = set('，。！？、；：）》」』】…—!?.,～~♡♥❤ー·・')
+NO_START = set('，。！？、；：）》」』】…—!?.,～~♡♥❤ー·・‼⁇⁈⁉')
 OPENING = set('（《「『【“‘(')
 PARTICLES = set('的了吗呢吧啊嘛呀哦着过们得地喔哟呗啦哈嗯么')
-BREAK_AFTER = set('，。！？、；：…!?')
+BREAK_AFTER = set('，。！？、；：…!?‼⁇⁈⁉')
+CLASSIFIERS = set('个些点次下位种遍回只件张条本杯口声')  # 有/个 弟弟, 一/下: the counter stays with its number
+COUNTED = set('一二两三四五六七八九十几这那哪每有半')
 
 @lru_cache(maxsize=1)
 def _jieba():
@@ -32,7 +34,8 @@ def tokens(text):
     out = []
     for w in words:
         if not w: continue
-        glue = out and (w[0] in NO_START or (len(w) == 1 and w in PARTICLES) or out[-1][-1] in OPENING)
+        glue = out and (w[0] in NO_START or (len(w) == 1 and w in PARTICLES) or out[-1][-1] in OPENING
+                        or (len(w) == 1 and w in CLASSIFIERS and out[-1][-1] in COUNTED))  # 有个 / 一下 stay whole
         if glue: out[-1] += w
         else: out.append(w)
     spans = [(m.start(), m.end()) for w in PROTECTED for m in re.finditer(re.escape(w), text)]
@@ -76,6 +79,7 @@ def _break_bonus(left, right):
     if left[-1] in BREAK_AFTER or left[-1] in '♥♡❤': bonus += 2.5
     if right[0] in PRONOUN_START: bonus += 1.2
     if len(left) == 1 and left in BIND_NEXT: bonus -= 3.0
+    if right[0] in CLASSIFIERS and left[-1] in COUNTED: bonus -= 3.0
     if left[-1] in PARTICLES and left[-1] != '的': bonus += .6
     if left[-1] == '的' and right[0] not in BREAK_AFTER: bonus -= 1.6  # 的 belongs to the noun after it
     return bonus
@@ -88,6 +92,9 @@ def partition(text, n):
     if n <= 0 or n > len(toks): return None
     lens = [len(t) for t in toks]; avg = sum(lens) / n; m = len(toks)
     bonus = [_break_bonus(toks[j], toks[j + 1]) if j + 1 < m else 0. for j in range(m)]
+    for j in range(m - 1):
+        # A subject pronoun that opens a clause (诶，你 / 有个弟弟？) stays with its verb.
+        if toks[j] in PRONOUN_START and (j == 0 or toks[j - 1][-1] in BREAK_AFTER): bonus[j] -= 2.5
     best_total, best_split = None, None
     for cap in sorted({sum(lens[a:b]) for a in range(m) for b in range(a + 1, m + 1)}):
         if cap < max(lens): continue

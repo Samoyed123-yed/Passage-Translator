@@ -244,7 +244,7 @@ def fit_text(text,source_box,vertical,font_path,bubble=None,source_text='',obsta
                 best['vertical']=vertical; best['occupancy']=round(filled_area/available,4)
     return best
 
-CLOSING='，。！？、；：）》」』】…—!?.,～~♡♥❤'
+CLOSING='，。！？、；：）》」』】…—!?.,～~♡♥❤‼⁇⁈⁉'
 OPENING='（《「『【“‘('
 VERTICAL_FORMS=str.maketrans('（）「」『』…—','︵︶﹁﹂﹃﹄︙︱')
 
@@ -387,11 +387,31 @@ def fit_columns(text,box,font_path,bubble=None,obstacles=(),reference_size=0,sou
 # Proportions measured on a scanlation group's edition (272 balloons, 2026-11-20):
 # column pitch 1.16 em, character advance 1.0 em, Chinese 1.15x the Japanese glyph,
 # block centred on the balloon centroid (offset < 1%), >= 0.24 em clear of the edge.
-PITCH, ADVANCE, SOURCE_SCALE, MIN_SCALE, MARGIN = 1.19, 1.04, 1.2, .72, .12
+# Measured on a scanlation group's book (160 balloons, 2026-12): columns sit 0.30-0.32 em
+# apart, the block covers ~52-58% of the balloon height and ~47% of its width, and type is
+# about 10% smaller than a first-fit layout. Enlarging past the source size is therefore
+# modest (1.08x; 1.15-1.25x for short replies) and stops where the block would crowd.
+PITCH, ADVANCE, SOURCE_SCALE, MIN_SCALE, MARGIN = 1.30, 1.04, 1.08, .72, .12
+FILL_H, FILL_W = .70, .66  # larger-than-source type may fill at most this share of the balloon
+PAIRED = (('[！!][？?]', '⁉'), ('[？?][！!]', '⁈'), ('[！!]{2}', '‼'), ('[？?]{2}', '⁇'))
+
+PAIR_ASCII = {'⁉': '!?', '⁈': '?!', '‼': '!!', '⁇': '??'}
+
+def pair_marks(text):
+    """!? and !! share one vertical cell, side by side, as lettered by hand (啥!? / 对不起!!)."""
+    return re.sub('[！!？?]{2}', lambda m: next((g for pat, g in PAIRED if re.fullmatch(pat, m.group())), m.group()), text)
 VERTICAL_PUNCT = str.maketrans('（）「」『』…—，。、：；', '︵︶﹁﹂﹃﹄︙︱︐︒︑︓︔')
+
+def _trim(line):
+    """A column that ends on a comma or full stop drops it: the break itself is the pause
+    (我叫陆 / 是弟弟哦♡), as hand lettering does. Marks that carry tone (！？…) stay."""
+    return line.rstrip('，、。,') or line
 
 def _lines_for(text, n, emphasis):
     """n lines of (string, scale). Emphasised span gets its own line(s) at 1.3x."""
+    return [(_trim(s), scale) for s, scale in lines] if (lines := _raw_lines(text, n, emphasis)) else lines
+
+def _raw_lines(text, n, emphasis):
     import linebreak
     if emphasis:
         a, b = emphasis; pre, emph, post = text[:a], text[a:b], text[b:]
@@ -423,6 +443,7 @@ def fit_balloon(text, box, font_path, bubble=None, obstacles=(), reference_size=
     import linebreak
     text = re.sub(r'\s+', '', text)
     if not text: return None
+    if not horizontal: text = pair_marks(text)
     sx, sy, ex, ey = map(int, box)
     if bubble:
         bx, by, bX, bY = map(int, bubble['box']); allowed = bubble['safe'].astype(bool).copy()
@@ -448,11 +469,11 @@ def fit_balloon(text, box, font_path, bubble=None, obstacles=(), reference_size=
     source_len = len(re.sub(r'[\W_]', '', source_text)) or len(text)
     ref = reference_size or math.sqrt(max(1, (ex - sx) * (ey - sy)) / max(1, source_len)) * .85
     # Short cries/replies in small balloons are set larger, as the group does (up to 1.4x).
-    short = len(re.sub(r'[\W♥♡❤]', '', text)) <= 6
+    letters = len(re.sub(r'[\W♥♡❤]', '', text)); short = letters <= 6
     # Larger-than-source type is a measured habit of Japanese scanlations only; Korean and
     # English sources never get Chinese bigger than the original lettering (user rule).
     japanese = not source_text or re.search('[぀-ヿ一-鿿]', source_text) and not re.search('[A-Za-z]', source_text)
-    hi = max(8, round(ref * ((1.4 if short and bubble else SOURCE_SCALE) if japanese else 1.))); lo = max(7, round(ref * MIN_SCALE))
+    hi = max(8, round(ref * (((1.25 if letters <= 3 else 1.15) if short and bubble else SOURCE_SCALE) if japanese else 1.))); lo = max(7, round(ref * MIN_SCALE))
     # User rule: Chinese no longer than the Japanese keeps at least the Japanese size.
     # When the normal margin cannot hold it, the margin and spacing tighten instead.
     no_shrink = bool(reference_size) and len(re.sub(r'[\W♥♡❤_]', '', text)) <= source_len
@@ -461,7 +482,8 @@ def fit_balloon(text, box, font_path, bubble=None, obstacles=(), reference_size=
     margin_scale = (.04 if relaxed else MARGIN) if bubble else (.0 if relaxed else .06)
     pitch_k, advance_k = (1.08, 1.0) if relaxed else (PITCH, ADVANCE)
     first_fit = hi
-    fill_len = .55 if horizontal else .74  # horizontal lines run ~55% of the balloon width
+    fill_len = .55 if horizontal else .62  # horizontal lines run ~55% of the balloon width
+    base = reference_size or ref  # sizes above this are a choice, not a need: they must leave air
     def extra(lines, size):
         # Smaller-than-largest size costs a little; extra columns and a stranded short
         # column ("然后" alone between long ones) cost more.
@@ -492,28 +514,33 @@ def fit_balloon(text, box, font_path, bubble=None, obstacles=(), reference_size=
         def pick_run(runs, at):
             hit = [r for r in runs if r[0] <= at < r[1]]
             return hit[0] if hit else (max(runs, key=lambda r: r[1] - r[0]) if runs else None)
-        def free_place(lines, sizes):
-            """Scanlation-style free placement: columns spread evenly across the width at the
-            text's centre row (equal side margins), each column centred in the vertical space
-            open at its own x, with a gentle right-high / left-low stagger. None if it can't."""
+        def free_place(lines, sizes, spread=False):
+            """One or two columns around the balloon centre. Normally they sit 0.3 em apart with
+            their tops level, as hand lettering does. spread=True is the layout for a pinched
+            (two-lobed) interior: columns spread across the width, each centred in the vertical
+            space open at its own x, right-high / left-low. None if it can't."""
             n = len(lines); heights = [len(s) * sz * advance_k for (s, _), sz in zip(lines, sizes)]
             row = pick_run(runs_of(fit_bool[min(H - 1, max(0, int(round(ay))))]), int(round(ax)))
             if row is None: return None
             L, R = row; ink_w = sum(sizes); span = R - L
-            gap = min(max((span - ink_w) / (n + 1), (pitch_k - 1) * min(sizes)), (.9 if n <= 2 else .5) * max(sizes))
+            gap = min(max((span - ink_w) / (n + 1), (pitch_k - 1) * min(sizes)), .9 * max(sizes)) if spread else (pitch_k - 1) * max(sizes)
             total = ink_w + gap * (n - 1)
             if total > span: return None
             right = min(R, max(L + total, ax + total / 2))
-            cols, x = [], right
+            cols, x = [], right; level = ay - max(heights) / 2
             for i, ((s, _), sz, h) in enumerate(zip(lines, sizes, heights)):
                 x0, x1 = x - sz, x
                 a, b = int(math.floor(x0)), int(math.ceil(x1))
                 if a < 0 or b > W: return None
                 run = pick_run(runs_of(fit_bool[:, a:b].all(axis=1)), int(round(ay)))
                 if run is None or run[1] - run[0] < h: return None
-                slack = (run[1] - run[0] - h) / 2
-                shift = (i - (n - 1) / 2) * min(.55 * sz, slack / max(1, (n - 1) / 2)) if n > 1 and not horizontal else 0
-                top = min(max((run[0] + run[1]) / 2 - h / 2 + shift, run[0]), run[1] - h)
+                if spread or horizontal:
+                    slack = (run[1] - run[0] - h) / 2
+                    shift = (i - (n - 1) / 2) * min(.55 * sz, slack / max(1, (n - 1) / 2)) if n > 1 and not horizontal else 0
+                    top = min(max((run[0] + run[1]) / 2 - h / 2 + shift, run[0]), run[1] - h)
+                else:
+                    top = level  # level tops; a column that would leave the balloon rejects the layout
+                    if top < run[0] or top + h > run[1]: return None
                 cols.append((x0, top, x1, top + h)); x -= sz + gap
             return cols
         before = len(options)
@@ -525,23 +552,26 @@ def fit_balloon(text, box, font_path, bubble=None, obstacles=(), reference_size=
             block_h = max(len(s) * sz * advance_k for (s, _), sz in zip(lines, sizes))
             # Free spread only for one or two short columns (split lobes); longer text stays a compact block.
             cols = free_place(lines, sizes) if bubble and n <= 2 else None
+            if bubble and n == 2 and not (cols and all(inside(*c) for c in cols)): cols = free_place(lines, sizes, True)
             if cols and all(inside(*c) for c in cols):
                 bw = max(c[2] for c in cols) - min(c[0] for c in cols); bh = max(c[3] for c in cols) - min(c[1] for c in cols)
-                score = (abs(math.log(block_h / max(1, avail_h * fill_len))) + .6 * abs(math.log(bw / max(1, avail_w * .60)))
+                if size > base and not fixed_size and (bh > FILL_H * avail_h or bw > FILL_W * avail_w): continue
+                score = (abs(math.log(block_h / max(1, avail_h * fill_len))) + .6 * abs(math.log(bw / max(1, avail_w * .52)))
                          + .04 * n - .12 * linebreak.quality([s for s, _ in lines]))
                 options.append((score + extra(lines, size), size, lines, sizes, cols)); continue
             if block_w > avail_w or block_h > avail_h: continue
+            if bubble and size > base and not fixed_size and (block_h > FILL_H * avail_h or block_w > FILL_W * avail_w): continue
             for dx, dy in ((0, 0), (0, -.06), (0, .06), (-.06, 0), (.06, 0), (0, -.12), (0, .12), (-.12, 0), (.12, 0)):
                 right = ax + block_w / 2 + dx * avail_w; top = ay - block_h / 2 + dy * avail_h
                 cols, x = [], right
                 # Compact block whose columns step down slightly to the left, as the group sets it.
-                step = .3 * size if n > 2 and not horizontal else 0; top -= step * (n - 1) / 2
+                step = .1 * size if n > 2 and not horizontal else 0; top -= step * (n - 1) / 2
                 for i, ((s, _), sz, wdt) in enumerate(zip(lines, sizes, widths)):
                     h = len(s) * sz * advance_k; t = top + i * step + ((block_h - h) / 2 if horizontal else 0)  # horizontal lines are centred
                     cols.append((x - sz, t, x, t + h)); x -= wdt
                 if all(inside(*c) for c in cols):
-                    # The group fills ~74% of the balloon height and ~60% of its width.
-                    score = (abs(math.log(block_h / max(1, avail_h * fill_len))) + .6 * abs(math.log(block_w / max(1, avail_w * .60)))
+                    # The group fills ~60% of the balloon height and ~50% of its width.
+                    score = (abs(math.log(block_h / max(1, avail_h * fill_len))) + .6 * abs(math.log(block_w / max(1, avail_w * .52)))
                              + 2.5 * math.hypot(dx, dy) + .04 * n - .12 * linebreak.quality([s for s, _ in lines]))
                     options.append((score + extra(lines, size), size, lines, sizes, cols)); break
         if len(options) > before and not before: first_fit = size
@@ -559,6 +589,7 @@ def fit_balloon(text, box, font_path, bubble=None, obstacles=(), reference_size=
                 if horizontal:  # back from the rotated frame: line centre y = H-1-centre u
                     draw.text((y0 + j * sz * advance_k + sz / 2, shown.shape[0] - 1 - (x0 + x1) / 2), ch, font=face, fill=255, anchor='mm')
                 else:
+                    if ch in PAIR_ASCII and font.getbbox(ch) == font.getbbox('￿'): ch = PAIR_ASCII[ch]  # face without ‼ ⁉
                     draw_cell(draw, (x0 + x1) / 2, y0 + j * sz * advance_k, ch.translate(VERTICAL_PUNCT), font, face if face is not font else None)
         ink = np.asarray(tile) > 0
         if not ink.any() or (ink & ~shown).sum() > ink.sum() * .03: continue
